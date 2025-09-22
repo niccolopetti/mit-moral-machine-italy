@@ -1,0 +1,116 @@
+name: Execute notebooks and push results
+
+on:
+  push:
+    branches-ignore:
+      - executed-notebooks
+    paths:
+      - 'notebooks/**'
+  workflow_dispatch:
+
+jobs:
+  run-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      EXECUTED_BRANCH: executed-notebooks
+      PYTHON_VERSION: '3.11'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH || true
+          echo "$HOME/.local/bin" >> $GITHUB_PATH || true
+          echo "$HOME/.uv/bin" >> $GITHUB_PATH || true
+
+      - name: Restore uv cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+            .venv
+          key: uv-${{ runner.os }}-${{ env.PYTHON_VERSION }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+
+      - name: Sync dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Execute notebooks
+        run: |
+          set -e
+          echo "Executing notebooks in 'notebooks' with timeout 80s"
+          shopt -s nullglob
+          for nb in notebooks/*.ipynb; do
+            echo "→ Executing: $nb"
+            uv run jupyter nbconvert \
+              --to notebook \
+              --inplace \
+              --execute "$nb" \
+              --ExecutePreprocessor.timeout=80
+          done
+          echo "All notebooks executed."
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Publish executed notebooks to branch (worktree)
+        run: |
+          set -e
+
+          # These come from job env for clarity
+          BRANCH="${EXECUTED_BRANCH}"
+
+          # Collect executed artifacts from this run
+          ARTIFACTS_DIR="/tmp/executed"
+          rm -rf "$ARTIFACTS_DIR" && mkdir -p "$ARTIFACTS_DIR"
+          [ -d notebooks ] && cp -r notebooks "$ARTIFACTS_DIR/" || echo "No 'notebooks' directory found to publish."
+          [ -d outputs ] && cp -r outputs "$ARTIFACTS_DIR/" || echo "No 'outputs' directory found to publish."
+
+          # Prepare/checkout target branch using a dedicated worktree
+          WORKTREE_DIR=".worktree/executed"
+          rm -rf "$WORKTREE_DIR"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH":"$BRANCH"
+            git worktree add "$WORKTREE_DIR" "$BRANCH"
+          else
+            git worktree add -b "$BRANCH" "$WORKTREE_DIR"
+          fi
+
+          # Sync artifacts into the worktree without touching .git metadata
+          if [ -d "$ARTIFACTS_DIR/notebooks" ]; then
+            mkdir -p "$WORKTREE_DIR/notebooks"
+            rsync -a --delete "$ARTIFACTS_DIR/notebooks/" "$WORKTREE_DIR/notebooks/"
+          fi
+          if [ -d "$ARTIFACTS_DIR/outputs" ]; then
+            mkdir -p "$WORKTREE_DIR/outputs"
+            rsync -a --delete "$ARTIFACTS_DIR/outputs/" "$WORKTREE_DIR/outputs/"
+          fi
+
+          # Commit and push changes from inside the worktree
+          cd "$WORKTREE_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "Update executed notebooks and outputs from ${GITHUB_SHA}"
+            git push origin HEAD:"$BRANCH"
+          else
+            echo "No changes to commit."
+          fi
+
+          # Cleanup worktree (best effort)
+          cd - >/dev/null
+          git worktree remove "$WORKTREE_DIR" --force || true
